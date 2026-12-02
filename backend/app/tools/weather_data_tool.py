@@ -1,4 +1,4 @@
-﻿import time
+import time
 import httpx
 
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ REQUEST_TIMEOUT = 15.0
 
 _weather_cache = {}
 _cache_lock = Lock()
+_provider_request_lock = Lock()
 
 _open_meteo_cooldown_until = 0.0
 
@@ -56,13 +57,18 @@ def _build_weather_response(code, airport, current, source):
 # --------------------------------------------------
 
 def _fetch_from_open_meteo(code, airport):
+    # Serialize provider requests and recheck cooldown after waiting.
+    with _provider_request_lock:
+        with _cache_lock:
+            if time.monotonic() < _open_meteo_cooldown_until:
+                return None
+
+        return _request_open_meteo(code, airport)
+
+
+def _request_open_meteo(code, airport):
 
     global _open_meteo_cooldown_until
-
-    # Avoid repeated requests during a rate-limit cooldown.
-    with _cache_lock:
-        if time.monotonic() < _open_meteo_cooldown_until:
-            return None
 
     url = "https://api.open-meteo.com/v1/forecast"
 
