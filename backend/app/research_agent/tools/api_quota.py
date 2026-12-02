@@ -76,7 +76,13 @@ class ApiQuota:
             with db:
                 begin_immediate(db, "api_quota")
                 db.execute('INSERT OR IGNORE INTO quota(provider,category,used) VALUES(?,?,?)', (provider,category,initial_used))
-                used, until = db.execute('SELECT used,cooldown_until FROM quota WHERE provider=? AND category=?',(provider,category)).fetchone()
+                row = db.execute(
+                    'SELECT used,cooldown_until FROM quota WHERE provider=? AND category=?',
+                    (provider, category)
+                ).fetchone()
+
+                used = _row_value(row, "used", 0)
+                until = _row_value(row, "cooldown_until", 1)
                 if db.execute("SELECT 1 FROM pending_request WHERE provider=? AND category=?", (provider, category)).fetchone():
                     return QuotaDecision(False, "pending_request", used, max(0, limit-used))
                 if until > time.time():
