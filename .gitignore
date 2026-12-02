@@ -41,3 +41,9 @@ dist/
 *.bak
 *.log
 stabilization_backups/
+
+# Required airport registry and operational data
+!backend/app/research_agent/data/
+!backend/app/research_agent/data/airports.json
+!backend/app/research_agent/data/global_airports.csv
+!backend/app/research_agent/data/global_runways.csv
