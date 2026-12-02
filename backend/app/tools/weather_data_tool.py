@@ -1,10 +1,8 @@
-import os
-import time
+﻿import time
 import httpx
 
 from datetime import datetime, timezone
 from threading import Lock
-from dotenv import load_dotenv
 
 from app.tools.airport_lookup import lookup_airport
 
@@ -13,16 +11,15 @@ from app.tools.airport_lookup import lookup_airport
 # 1. CONFIGURATION
 # --------------------------------------------------
 
-load_dotenv()
-
-WEATHERAPI_KEY = os.getenv("WEATHERAPI_KEY")
-
 CACHE_TTL_SECONDS = 300
-MAX_RETRIES = 3
+RATE_LIMIT_COOLDOWN_SECONDS = 60
+MAX_RETRIES = 2
 REQUEST_TIMEOUT = 15.0
 
 _weather_cache = {}
 _cache_lock = Lock()
+
+_open_meteo_cooldown_until = 0.0
 
 
 # --------------------------------------------------
@@ -55,10 +52,17 @@ def _build_weather_response(code, airport, current, source):
 
 
 # --------------------------------------------------
-# 3. PRIMARY PROVIDER - OPEN-METEO
+# 3. OPEN-METEO ONLY PROVIDER
 # --------------------------------------------------
 
 def _fetch_from_open_meteo(code, airport):
+
+    global _open_meteo_cooldown_until
+
+    # Avoid repeated requests during a rate-limit cooldown.
+    with _cache_lock:
+        if time.monotonic() < _open_meteo_cooldown_until:
+            return None
 
     url = "https://api.open-meteo.com/v1/forecast"
 
@@ -80,7 +84,7 @@ def _fetch_from_open_meteo(code, airport):
         "forecast_days": 1,
     }
 
-    retry_status_codes = {429, 500, 502, 503, 504}
+    retry_status_codes = {500, 502, 503, 504}
 
     for attempt in range(MAX_RETRIES):
 
@@ -89,12 +93,20 @@ def _fetch_from_open_meteo(code, airport):
 
                 response = client.get(url, params=params)
 
-                if response.status_code in retry_status_codes:
+                # HTTP 429: stop immediately and activate cooldown.
+                if response.status_code == 429:
+                    with _cache_lock:
+                        _open_meteo_cooldown_until = (
+                            time.monotonic()
+                            + RATE_LIMIT_COOLDOWN_SECONDS
+                        )
+                    return None
 
+                # Retry temporary server errors only.
+                if response.status_code in retry_status_codes:
                     if attempt < MAX_RETRIES - 1:
                         time.sleep(2 ** attempt)
                         continue
-
                     return None
 
                 response.raise_for_status()
@@ -133,72 +145,7 @@ def _fetch_from_open_meteo(code, airport):
 
 
 # --------------------------------------------------
-# 4. BACKUP PROVIDER - WEATHERAPI
-# --------------------------------------------------
-
-def _fetch_from_weatherapi(code, airport):
-
-    if not WEATHERAPI_KEY:
-        return None
-
-    url = "https://api.weatherapi.com/v1/current.json"
-
-    params = {
-        "key": WEATHERAPI_KEY,
-        "q": (
-            f"{airport['latitude']},"
-            f"{airport['longitude']}"
-        ),
-    }
-
-    try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
-
-            response = client.get(url, params=params)
-            response.raise_for_status()
-            payload = response.json()
-
-        current = payload.get("current")
-
-        if not isinstance(current, dict):
-            return None
-
-        weather = {
-            "time": current.get("last_updated"),
-            "temperature_c": current.get("temp_c"),
-            "humidity_percent": current.get("humidity"),
-            "precipitation_mm": current.get("precip_mm"),
-
-            # WeatherAPI provides precipitation, not a
-            # separate current rain measurement.
-            "rain_mm": None,
-
-            "weather_code": (
-                current.get("condition", {}).get("code")
-            ),
-            "cloud_cover_percent": current.get("cloud"),
-            "wind_speed_kmh": current.get("wind_kph"),
-            "wind_gusts_kmh": current.get("gust_kph"),
-
-            # WeatherAPI visibility is in kilometres.
-            "visibility_m": (
-                current.get("vis_km") * 1000
-                if current.get("vis_km") is not None
-                else None
-            ),
-        }
-
-        return _build_weather_response(
-            code, airport, weather, "WeatherAPI"
-        )
-
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
-
-        return None
-
-
-# --------------------------------------------------
-# 5. MAIN WEATHER DATA TOOL
+# 4. MAIN WEATHER DATA TOOL
 # --------------------------------------------------
 
 def get_weather_data(airport_code: str) -> dict:
@@ -222,22 +169,16 @@ def get_weather_data(airport_code: str) -> dict:
         age = time.monotonic() - cached_entry["cached_at"]
 
         if age < CACHE_TTL_SECONDS:
-
             return {
                 **cached_entry["data"],
                 "cached": True,
                 "stale": False,
             }
 
-    # First try Open-Meteo.
+    # Open-Meteo is the only provider.
     result = _fetch_from_open_meteo(code, airport)
 
-    # If Open-Meteo fails, try WeatherAPI.
-    if result is None:
-
-        result = _fetch_from_weatherapi(code, airport)
-
-    # Store successful response from either provider.
+    # Store successful Open-Meteo response.
     if result is not None:
 
         with _cache_lock:
@@ -252,7 +193,7 @@ def get_weather_data(airport_code: str) -> dict:
             "stale": False,
         }
 
-    # If both providers fail, use old cached data.
+    # Use previously retrieved data if available.
     if cached_entry is not None:
 
         return {
@@ -261,19 +202,18 @@ def get_weather_data(airport_code: str) -> dict:
             "cached": True,
             "stale": True,
             "warning": (
-                "Both weather providers are unavailable. "
-                "Showing previously retrieved weather data. "
-                "This information may be outdated."
+                "Open-Meteo is unavailable or temporarily "
+                "rate-limited. Showing previously retrieved "
+                "weather data. This information may be outdated."
             ),
         }
 
-    # No provider or cached data is available.
+    # No provider response or cached data is available.
     return {
         "success": False,
         "airport_code": code,
         "reason": (
-            "Weather data is unavailable from both "
-            "Open-Meteo and WeatherAPI."
+            "Weather data is currently unavailable from Open-Meteo."
         ),
         "cached": False,
         "stale": False,
