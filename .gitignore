@@ -47,3 +47,7 @@ stabilization_backups/
 !backend/app/research_agent/data/airports.json
 !backend/app/research_agent/data/global_airports.csv
 !backend/app/research_agent/data/global_runways.csv
+
+# Required weather airport lookup dataset
+!backend/app/data/
+!backend/app/data/airports.csv
